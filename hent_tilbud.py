@@ -2,7 +2,10 @@ import json, re, sys, time, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 
-KAEDER = {"11deC": "REMA 1000", "bdf5A": "føtex", "DWZE1w": "365discount"}
+VERSION = 2
+# REMA 1000 hentes fra REMA's eget API (rema_katalog.py), ikke fra Tjek
+KAEDER = {"bdf5A": "føtex", "DWZE1w": "365discount"}
+MAX_GANGE_NORMAL = 2.0   # kr./kg over 2 × REMA-normalprisen for ingrediensen = forkert vare (fx pålæg)
 API = "https://squid-api.tjek.com/v2/offers/search"
 MAX_DAGE = 21
 TOP_N = 3
@@ -54,37 +57,66 @@ def maengde_tekst(o):
     fmt = lambda x: str(int(x)) if float(x).is_integer() else str(x)
     return f"{fmt(a)}–{fmt(b)} {unit}" if a != b else f"{fmt(a)} {unit}"
 
+SUFFIKS = r"(?:e|er|erne|en|ene|et|s|r|n|ne|ns)?"
+
+
 def matcher(heading, termer, udeluk, beskrivelse=""):
+    """Hele ord (med bøjningsendelse). Et søgeord med * til sidst må også være starten af et sammensat ord
+    (laks* → laksestykke). «dild- eller skaldyrsdressing» tæller som sammensat ord."""
     h = re.sub(r"\s+", " ", heading.lower())
     b = (beskrivelse or "").lower()
+    rene = [t.rstrip("*") for t in termer]
     for u in udeluk:
         if not u:
             continue
         if u not in h:
-            if u in b and not any(t in u for t in termer):
+            if u in b and not any(t in u for t in rene):
                 return False
             continue
-        if any(t in u for t in termer):
+        if any(t in u for t in rene):
             h = re.sub(r"[^\s,]*" + re.escape(u) + r"[^\s,]*", " ", h)
         else:
             return False
-    return any(re.search(r"(?<![a-zæøå])" + re.escape(t), h) for t in termer)
+    for t in termer:
+        if t.endswith("*"):
+            mønster = r"(?<![a-zæøå])" + re.escape(t.rstrip("*"))
+        else:
+            mønster = r"(?<![a-zæøå])" + re.escape(t) + SUFFIKS + r"(?![a-zæøå\-])"
+        if re.search(mønster, h):
+            return True
+    return False
+
+
+def noegle(kaede, vare, pris, til):
+    v = re.sub(r"[^a-zæøå0-9]+", " ", str(vare).replace("*", "").lower()).strip()
+    return (kaede, v, round(float(pris or 0), 2), str(til)[:10])
+
 
 def main():
     inp = json.load(sys.stdin)
     rows = inp["soegeord"] if isinstance(inp, dict) else inp
     findes = {str(i).replace("\\", "").strip() for i in inp.get("eksisterende_ids", [])} if isinstance(inp, dict) else set()
+    normal = {str(k).strip().lower(): v for k, v in (inp.get("normalpriser") or {}).items()} if isinstance(inp, dict) else {}
+    # «eksisterende»: rækker i Tilbud [{tilbuds_id, kaede, vare, pris, til}] – bruges til dubletter
+    noegle_findes, dubletter = set(), []
+    for e in (inp.get("eksisterende") or []) if isinstance(inp, dict) else []:
+        k = noegle(e.get("kaede"), (e.get("vare") or "").replace("*", ""), e.get("pris"), e.get("til"))
+        if k in noegle_findes and e.get("tilbuds_id"):
+            dubletter.append(str(e["tilbuds_id"]).replace("\\", ""))
+        noegle_findes.add(k)
+        if e.get("tilbuds_id"):
+            findes.add(str(e["tilbuds_id"]).replace("\\", "").strip())
     rows = [r for r in rows if (r.get("soegeord") or "").strip() and r.get("aktiv", True) not in (False, "__NO__")]
     nu = datetime.now(timezone.utc)
     hentet = nu.astimezone(timezone(timedelta(hours=1))).date().isoformat()
-    fejl, ud, set_ids = [], [], set()
+    fejl, ud, set_ids, set_noegler, frasorteret = [], [], set(), set(), []
     grupper = {}
     for r in rows:
         key = r["soegeord"].strip().lower()
         g = grupper.setdefault(key, {"ingredienser": [], "udeluk": set()})
         g["ingredienser"].append(r["ingrediens"])
         g["udeluk"].update(u.strip().lower() for u in (r.get("udeluk") or "").split(",") if u.strip())
-    alle_termer = sorted({t.strip() for s in grupper for t in s.split(",") if t.strip()})
+    alle_termer = sorted({t.strip().rstrip("*") for s in grupper for t in s.split(",") if t.strip().rstrip("*")})
     def hent_sikkert(t):
         try:
             return t, hent(t), None
@@ -100,7 +132,7 @@ def main():
         termer = [t.strip() for t in soegeord.split(",") if t.strip()]
         fundne = {}
         for t in termer:
-            for o in resultater.get(t, []):
+            for o in resultater.get(t.rstrip("*"), []):
                 fundne[o["id"]] = o
         kandidater = []
         for o in fundne.values():
@@ -111,6 +143,11 @@ def main():
             if til < nu or (til - fra).days > MAX_DAGE:
                 continue
             if not matcher(o["heading"], termer, g["udeluk"], o.get("description")):
+                continue
+            kpk = kr_pr_kg(o)
+            ref = [normal[i.lower()] for i in g["ingredienser"] if normal.get(i.lower())]
+            if kpk is not None and ref and kpk > MAX_GANGE_NORMAL * min(ref):
+                frasorteret.append(f"{kaede}: {o['heading'][:60]} ({kpk} kr./kg mod normalt {min(ref)})")
                 continue
             kandidater.append((kaede, o))
         pr_kaede = {}
@@ -124,12 +161,18 @@ def main():
                 set_ids.add(o["id"])
                 fra = dt(o["run_from"]).astimezone(timezone(timedelta(hours=1)))
                 til = dt(o["run_till"]).astimezone(timezone(timedelta(hours=1)))
+                # Tjek giver samme tilbud nyt id ved hver hentning: dublet = samme kæde, vare, pris og slutdato
+                nk = noegle(kaede, o["heading"], o["pricing"]["price"], til.date().isoformat())
+                if nk in set_noegler:
+                    continue
+                set_noegler.add(nk)
                 ud.append({
                     "tilbuds_id": o["id"], "vare": re.sub(r"\s+", " ", o["heading"]).strip()[:120], "kaede": kaede,
                     "pris": o["pricing"]["price"], "maengde": maengde_tekst(o), "kr_pr_kg": kr_pr_kg(o),
                     "gyldig_fra": fra.date().isoformat(), "gyldig_til": til.date().isoformat(),
                     "soegeord": soegeord, "hentet": hentet,
-                    "ingredienser": sorted(set(g["ingredienser"])),
+                    "ingredienser": sorted(set(g["ingredienser"])), "noegle": nk,
+                    "betingelser": "Flere varianter i samme tilbud" if re.search(r"\beller\b|/", o["heading"].lower()) else "",
                 })
     antal = {k: sum(1 for t in ud if t["kaede"] == k) for k in KAEDER.values()}
     if len(fejl) >= max(1, len(alle_termer) // 2) or sum(antal.values()) == 0:
@@ -144,13 +187,15 @@ def main():
              "date:Gyldig til:start": t["gyldig_til"], "date:Gyldig til:is_datetime": 0,
              "date:Hentet:start": t["hentet"], "date:Hentet:is_datetime": 0,
              "Søgeord": t["soegeord"],
-             "Tilbuds-ID": t["tilbuds_id"], "Ingredienser": ", ".join(t["ingredienser"])}
+             "Tilbuds-ID": t["tilbuds_id"], "Ingredienser": " | ".join(t["ingredienser"])}
+        if t["betingelser"]:
+            p["Betingelser"] = t["betingelser"]
         if t["kr_pr_kg"] is not None:
             p["Kr pr kg"] = t["kr_pr_kg"]
         return {"properties": p}
-    nye = [t for t in ud if t["tilbuds_id"] not in findes]
+    nye = [t for t in ud if t["tilbuds_id"] not in findes and t["noegle"] not in noegle_findes]
     sider = [side(t) for t in nye]
-    json.dump({"status": status, "antal_soegeord": len(grupper), "pr_kaede": antal,
+    json.dump({"version": VERSION, "status": status, "frasorteret": frasorteret, "dubletter": dubletter, "antal_soegeord": len(grupper), "pr_kaede": antal,
                "fejl": fejl, "antal_nye": len(nye),
                "batches": [sider[i:i + 100] for i in range(0, len(sider), 100)]},
               sys.stdout, ensure_ascii=False)
