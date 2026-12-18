@@ -1,8 +1,8 @@
-import json, re, sys, time, urllib.error, urllib.parse, urllib.request
+import difflib, json, re, sys, time, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 
-VERSION = 2
+VERSION = 3
 # REMA 1000 hentes fra REMA's eget API (rema_katalog.py), ikke fra Tjek
 KAEDER = {"bdf5A": "føtex", "DWZE1w": "365discount"}
 MAX_GANGE_NORMAL = 2.0   # kr./kg over 2 × REMA-normalprisen for ingrediensen = forkert vare (fx pålæg)
@@ -92,6 +92,16 @@ def noegle(kaede, vare, pris, til):
     return (kaede, v, round(float(pris or 0), 2), str(til)[:10])
 
 
+def ligner(a, b):
+    """Samme tilbud: samme kæde, pris og slutdato og (næsten) samme varenavn (stavefejl i Tjek-data)."""
+    return a[0] == b[0] and a[2] == b[2] and a[3] == b[3] and (
+        a[1] == b[1] or difflib.SequenceMatcher(None, a[1], b[1]).ratio() >= 0.92)
+
+
+def findes_ligner(k, samling):
+    return k in samling or any(ligner(k, x) for x in samling)
+
+
 def main():
     inp = json.load(sys.stdin)
     rows = inp["soegeord"] if isinstance(inp, dict) else inp
@@ -101,7 +111,7 @@ def main():
     noegle_findes, dubletter = set(), []
     for e in (inp.get("eksisterende") or []) if isinstance(inp, dict) else []:
         k = noegle(e.get("kaede"), (e.get("vare") or "").replace("*", ""), e.get("pris"), e.get("til"))
-        if k in noegle_findes and e.get("tilbuds_id"):
+        if findes_ligner(k, noegle_findes) and e.get("tilbuds_id"):
             dubletter.append(str(e["tilbuds_id"]).replace("\\", ""))
         noegle_findes.add(k)
         if e.get("tilbuds_id"):
@@ -163,7 +173,7 @@ def main():
                 til = dt(o["run_till"]).astimezone(timezone(timedelta(hours=1)))
                 # Tjek giver samme tilbud nyt id ved hver hentning: dublet = samme kæde, vare, pris og slutdato
                 nk = noegle(kaede, o["heading"], o["pricing"]["price"], til.date().isoformat())
-                if nk in set_noegler:
+                if findes_ligner(nk, set_noegler):
                     continue
                 set_noegler.add(nk)
                 ud.append({
@@ -193,7 +203,7 @@ def main():
         if t["kr_pr_kg"] is not None:
             p["Kr pr kg"] = t["kr_pr_kg"]
         return {"properties": p}
-    nye = [t for t in ud if t["tilbuds_id"] not in findes and t["noegle"] not in noegle_findes]
+    nye = [t for t in ud if t["tilbuds_id"] not in findes and not findes_ligner(t["noegle"], noegle_findes)]
     sider = [side(t) for t in nye]
     json.dump({"version": VERSION, "status": status, "frasorteret": frasorteret, "dubletter": dubletter, "antal_soegeord": len(grupper), "pr_kaede": antal,
                "fejl": fejl, "antal_nye": len(nye),
